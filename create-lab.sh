@@ -137,8 +137,6 @@ az aks get-credentials \
   --name "$CLUSTER_NAME" \
   --overwrite-existing
 
-kubectl --context "$CLUSTER_NAME" get nodes
-
 # The installer and Helm use the current context, not the explicit --context
 # used above. Stop rather than install into some other cluster.
 current_context="$(kubectl config current-context)"

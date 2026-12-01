@@ -11,7 +11,7 @@ resource providers; the script registers them if needed and waits for
 registration to finish. Then run:
 
 ```bash
-./create-aks.sh
+./create-lab.sh
 ```
 
 This creates a billable, single-node test cluster, an Azure OpenAI account with
@@ -26,7 +26,7 @@ globally unique; override these settings as needed:
 
 ```bash
 RESOURCE_GROUP=my-rg CLUSTER_NAME=my-aks LOCATION=francecentral \
-  OPENAI_ACCOUNT_NAME=my-unique-openai ./create-aks.sh
+  OPENAI_ACCOUNT_NAME=my-unique-openai ./create-lab.sh
 ```
 
 The script skips Azure resources and deployments that already exist and reruns
@@ -68,4 +68,4 @@ and any other resources in that group.** If you used a different group, run
 `RESOURCE_GROUP=my-rg ./delete-lab.sh`. The AKS-managed resource group is
 normally removed when the AKS cluster is deleted. Azure billing may still show
 charges incurred before deletion after the group is gone. To recreate the lab,
-run `./create-aks.sh` again.
+run `./create-lab.sh` again.
