@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Keep the lab in one resource group so delete-lab.sh can remove it later.
 RESOURCE_GROUP="${RESOURCE_GROUP:-agentlab-rg}"
 CLUSTER_NAME="${CLUSTER_NAME:-agentlab}"
 LOCATION="${LOCATION:-spaincentral}"
@@ -9,6 +10,7 @@ OPENAI_ACCOUNT_NAME="${OPENAI_ACCOUNT_NAME:-${CLUSTER_NAME}-openai}"
 OPENAI_DEPLOYMENT_CAPACITY="${OPENAI_DEPLOYMENT_CAPACITY:-1}"
 SUBSTRATE_VERSION="${SUBSTRATE_VERSION:-1.0.1}"
 
+# Check local tools before making any changes in Azure.
 for tool in az kubectl helm kagent; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Missing required command: $tool" >&2
@@ -16,7 +18,8 @@ for tool in az kubectl helm kagent; do
   fi
 done
 
-# Resource providers must be registered before creating their resources.
+# The subscription must opt in to the services behind Azure OpenAI and AKS.
+# Registration is a one-time operation; wait until it completes.
 # UI: Subscriptions → your subscription → Settings → Resource providers
 for provider in Microsoft.CognitiveServices Microsoft.ContainerService; do
   if [[ "$(az provider show \
@@ -32,14 +35,25 @@ for provider in Microsoft.CognitiveServices Microsoft.ContainerService; do
   fi
 done
 
-# Ensure the resource group exists.
+# GPT-5 mini needs Global Standard quota. Check before creating billable
+# resources rather than failing after the account or cluster already exists.
+default_model_quota="$(az cognitiveservices usage list \
+  --location "$LOCATION" \
+  --query "[?name.value=='OpenAI.GlobalStandard.gpt-5-mini'].limit | [0]" \
+  --output tsv)"
+if [[ -z "$default_model_quota" || "$default_model_quota" == "0" || "$default_model_quota" == "0.0" ]]; then
+  echo "No Global Standard quota for gpt-5-mini in $LOCATION; request quota before creating the lab" >&2
+  exit 1
+fi
+
+# Put the lab resources in a dedicated group for easy cleanup.
 # UI: Subscriptions → your subscription → Resource groups
 az group create \
   --name "$RESOURCE_GROUP" \
   --location "$LOCATION" \
   --output none
 
-# Ensure the Azure OpenAI account exists.
+# This account hosts the GPT models; it does not support Anthropic models.
 # UI: Subscriptions → your subscription → Resource groups → your resource group → Cognitive Services accounts
 if [[ "$(az cognitiveservices account list \
   --resource-group "$RESOURCE_GROUP" \
@@ -60,7 +74,8 @@ else
   echo "Azure OpenAI account already exists: $OPENAI_ACCOUNT_NAME"
 fi
 
-# Deploy chat models for later use by kagent.
+# Each model needs a deployment with its own Global Standard capacity. Skip
+# names that already exist so rerunning the script does not recreate them.
 # UI: Subscriptions → your subscription → Resource groups → your resource group → Cognitive Services accounts → your Azure OpenAI account → Deployments
 for model_spec in gpt-4.1-mini:2025-04-14 gpt-5-mini:2025-08-07; do
   IFS=: read -r model model_version <<< "$model_spec"
@@ -87,6 +102,7 @@ for model_spec in gpt-4.1-mini:2025-04-14 gpt-5-mini:2025-08-07; do
   fi
 done
 
+# kagent will use this URL to send requests to the deployed GPT model.
 openai_endpoint="$(az cognitiveservices account show \
   --resource-group "$RESOURCE_GROUP" \
   --name "$OPENAI_ACCOUNT_NAME" \
@@ -94,7 +110,7 @@ openai_endpoint="$(az cognitiveservices account show \
   --output tsv)"
 echo "Azure OpenAI endpoint: $openai_endpoint"
 
-# Ensure the AKS cluster exists.
+# AKS runs kagent and its dependencies on a single test node.
 # UI: Subscriptions → your subscription → Resource groups → your resource group → Kubernetes services
 if [[ "$(az aks list \
   --resource-group "$RESOURCE_GROUP" \
@@ -114,7 +130,7 @@ else
   echo "AKS cluster already exists: $CLUSTER_NAME"
 fi
 
-# Configure local Kubernetes credentials.
+# Make kubectl and the kagent installer point at the cluster just created.
 # UI: Subscriptions → your subscription → Resource groups → your resource group → Kubernetes services → your AKS cluster → Connect
 az aks get-credentials \
   --resource-group "$RESOURCE_GROUP" \
@@ -123,14 +139,16 @@ az aks get-credentials \
 
 kubectl --context "$CLUSTER_NAME" get nodes
 
-# The kagent installer and Helm use the current kubeconfig context.
+# The installer and Helm use the current context, not the explicit --context
+# used above. Stop rather than install into some other cluster.
 current_context="$(kubectl config current-context)"
 if [[ "$current_context" != "$CLUSTER_NAME" ]]; then
   echo "Expected Kubernetes context $CLUSTER_NAME, got $current_context" >&2
   exit 1
 fi
 
-# Install kagent, Agent Substrate, and their development PostgreSQL database.
+# The kagent CLI installs its CRDs, Agent Substrate, a development database,
+# and the controller in dependency order. Its config and values are temporary.
 kagent_config_dir="$(mktemp -d)"
 trap 'rm -f "$kagent_config_dir/config.yaml" "$kagent_config_dir/values.yaml"; rmdir "$kagent_config_dir"' EXIT
 
@@ -146,13 +164,16 @@ EOF
 cat > "$kagent_config_dir/values.yaml" <<EOF
 providers:
   azureOpenAI:
-    model: gpt-4.1-mini
+    model: gpt-5-mini
     config:
-      apiVersion: "2025-03-01-preview"
-      azureDeployment: gpt-4.1-mini
+      apiFormat: responses
+      apiVersion: ""
+      azureDeployment: gpt-5-mini
       azureEndpoint: "$openai_endpoint"
 EOF
 
+# Pass the account key only through the installer environment; its Helm chart
+# stores the key in a Kubernetes Secret for the default model.
 azure_openai_api_key="$(az cognitiveservices account keys list \
   --resource-group "$RESOURCE_GROUP" \
   --name "$OPENAI_ACCOUNT_NAME" \
